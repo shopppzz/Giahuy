@@ -15,6 +15,7 @@
     input, textarea, select { background: #0c0f17; color: #fff; }
     button { background: #2563eb; color: #fff; font-weight: 700; border: none; cursor: pointer; }
     button:hover { opacity: 0.92; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
     button.green { background: #16a34a; }
     button.pink { background: #e11d48; }
     button.red { background: #dc2626; }
@@ -41,7 +42,6 @@
     .c-pink { color: #fb7185; }
     .c-blue { color: #38bdf8; }
     .mini-nap-btn { position: absolute; right: 10px; bottom: 10px; width: auto; margin: 0; padding: 5px 9px; font-size: 11px; border-radius: 8px; background: #1e293b; border: 1px solid #334155; color: #e2e8f0; }
-
     .tabs-bar { display: flex; gap: 16px; overflow-x: auto; border-bottom: 1px solid #22283a; padding-bottom: 8px; margin-bottom: 12px; scrollbar-width: none; }
     .tabs-bar::-webkit-scrollbar { display: none; }
     .tab-btn { background: none; border: none; color: #94a3b8; font-size: 13.5px; font-weight: 700; padding: 6px 2px; margin: 0; width: auto; white-space: nowrap; border-radius: 0; border-bottom: 2px solid transparent; }
@@ -228,7 +228,7 @@
           Tối thiểu 20 key • Thành tiền: <b id="bulkCalcText" style="color:#38bdf8;">0đ</b>
         </div>
         <input id="bulkQtyInput" type="number" min="20" step="1" placeholder="Nhập số lượng key (VD: 20)" oninput="updateBulkCalc()" />
-        <button class="green" onclick="buyBulkKeys()">Mua tùy chọn</button>
+        <button id="buyBulkBtn" class="green" onclick="buyBulkKeys()">Mua tùy chọn</button>
         <div id="bulkFeedback" class="err"></div>
       </div>
 
@@ -245,7 +245,6 @@
         <div id="ctvBuyFeedback" class="err"></div>
       </div>
     </div>
-
     <div id="tabPanel_keys" style="display:none;">
       <div class="card">
         <h2>📋 Danh Sách Key Của Tôi</h2>
@@ -368,7 +367,6 @@
     </div>
   </div>
 </div>
-
 <script>
   const LAG_SNOOZE_KEY = "giahuy_lag_notice_until_2h";
   const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
@@ -460,7 +458,7 @@
   } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
   import {
     getFirestore, doc, getDoc, setDoc, updateDoc, addDoc, deleteDoc,
-    collection, getDocs, query, where, serverTimestamp, runTransaction
+    collection, getDocs, query, where, serverTimestamp, runTransaction, writeBatch
   } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
   const firebaseConfig = {
@@ -502,10 +500,10 @@
   let currentTotalDeposited = 0;
   let productsCache = [];
   let selectedProductId = "";
+  let isPurchasing = false;
 
   let adminKeysCache = { pkg: [], bulk: [], ctv: [] };
   let stockCounts = { pkg: {}, bulk: 0, ctv: 0 };
-
   function fmtMoney(n) {
     return Number(n || 0).toLocaleString("vi-VN") + "đ";
   }
@@ -814,50 +812,94 @@
     const qty = Math.max(0, parseInt(document.getElementById("ctvQtyInput").value, 10) || 0);
     document.getElementById("ctvCalcText").textContent = fmtMoney(qty * CTV_UNIT_PRICE);
   };
+  function setBuyButtonsLocked(locked, activeBtnId, activeText) {
+    isPurchasing = locked;
+    const ids = [
+      { id: "buySelectedPkgBtn", label: "⚡ Mua Key Ngay" },
+      { id: "buyBulkBtn", label: "Mua tùy chọn" },
+      { id: "buyCtvBtn", label: "Mua Key CTV (330đ/key)" }
+    ];
+    ids.forEach(function (item) {
+      const btn = document.getElementById(item.id);
+      if (!btn) return;
+      btn.disabled = locked;
+      btn.textContent = (locked && item.id === activeBtnId) ? activeText : item.label;
+    });
+  }
 
   async function executeKeyPurchase(options) {
+    if (isPurchasing) return;
     clearInlineFeedbacks();
     if (!requireLoginAction(options.feedbackId, "Vui lòng đăng nhập tài khoản để mua key.")) return;
+
     const qty = parseInt(options.qty, 10) || 0;
     if (qty < options.minQty) {
       return showErr("Số lượng tối thiểu là " + options.minQty + " key.", options.feedbackId);
+    }
+    if (qty > 400) {
+      return showErr("Mỗi lần mua tối đa 400 key để đảm bảo ổn định.", options.feedbackId);
     }
     if (options.requireCtv && !canBuyCtv()) {
       return showErr("Chỉ tài khoản CTV hoặc Admin mới được mua gói này.", options.feedbackId);
     }
 
     const totalPrice = qty * options.unitPrice;
-    const keysSnap = await getDocs(query(collection(db, COL_KEYS), where("sold", "==", false)));
-    const availableDocs = [];
-    keysSnap.forEach(function (d) {
-      const kd = d.data();
-      if (isExpiredKey(kd)) return;
-      if (options.matchFn(kd)) availableDocs.push(d);
-    });
-
-    if (availableDocs.length < qty) {
-      return showErr("Kho không đủ key (còn " + availableDocs.length + " key).", options.feedbackId);
+    if (currentBalance < totalPrice) {
+      return showErr("Số dư không đủ (cần " + fmtMoney(totalPrice) + ", hiện có " + fmtMoney(currentBalance) + ").", options.feedbackId);
     }
 
-    const pickedDocs = availableDocs.slice(0, qty);
-    const pickedCodes = [];
+    setBuyButtonsLocked(true, options.btnId, "⏳ Đang xuất " + qty + " key...");
 
     try {
+      const keysSnap = await getDocs(query(collection(db, COL_KEYS), where("sold", "==", false)));
+      const availableDocs = [];
+      keysSnap.forEach(function (d) {
+        const kd = d.data();
+        if (isExpiredKey(kd)) return;
+        if (options.matchFn(kd)) availableDocs.push(d);
+      });
+
+      if (availableDocs.length < qty) {
+        throw new Error("Kho không đủ key (còn " + availableDocs.length + " key).");
+      }
+
+      const candidateDocs = availableDocs.slice(0, Math.min(availableDocs.length, qty + 15));
+      let pickedCodes = [];
+
       await runTransaction(db, async function (tx) {
         const userRef = doc(db, COL_USERS, currentUser.uid);
         const userSnap = await tx.get(userRef);
         if (!userSnap.exists()) throw new Error("Không tìm thấy hồ sơ người dùng.");
+
         const uData = userSnap.data();
         const bal = Number(uData.balance || 0);
-        if (bal < totalPrice) throw new Error("Số dư không đủ (cần " + fmtMoney(totalPrice) + ").");
+        if (bal < totalPrice) {
+          throw new Error("Số dư không đủ (cần " + fmtMoney(totalPrice) + ").");
+        }
 
-        for (let i = 0; i < pickedDocs.length; i++) {
-          const kSnap = await tx.get(pickedDocs[i].ref);
-          if (!kSnap.exists() || kSnap.data().sold) {
-            throw new Error("Có key vừa được mua bởi người khác, vui lòng thử lại.");
+        const keySnaps = [];
+        for (let i = 0; i < candidateDocs.length; i++) {
+          keySnaps.push(await tx.get(candidateDocs[i].ref));
+        }
+
+        const validSnaps = [];
+        for (let i = 0; i < keySnaps.length; i++) {
+          const ks = keySnaps[i];
+          if (ks.exists() && ks.data().sold === false) {
+            validSnaps.push(ks);
+            if (validSnaps.length === qty) break;
           }
-          pickedCodes.push(String(kSnap.data().code || ""));
-          tx.update(pickedDocs[i].ref, {
+        }
+
+        if (validSnaps.length < qty) {
+          throw new Error("Kho vừa có người mua trước, chỉ còn " + validSnaps.length + " key. Vui lòng thử lại.");
+        }
+
+        pickedCodes = [];
+        for (let i = 0; i < validSnaps.length; i++) {
+          const ks = validSnaps[i];
+          pickedCodes.push(String(ks.data().code || "").trim());
+          tx.update(ks.ref, {
             sold: true,
             buyerUid: currentUser.uid,
             buyerName: currentDisplayName,
@@ -894,7 +936,9 @@
       await loadPublicCatalog();
       openKeyModal(options.label + " (x" + qty + ")", pickedCodes.join("\n"), new Date().toLocaleString("vi-VN"));
     } catch (err) {
-      showErr(err && err.message ? err.message : String(err), options.feedbackId);
+      showErr("Mua key thất bại: " + (err && err.message ? err.message : String(err)), options.feedbackId);
+    } finally {
+      setBuyButtonsLocked(false);
     }
   }
 
@@ -908,6 +952,7 @@
       unitPrice: Number(pkg.price || 0),
       label: pkg.name,
       requireCtv: false,
+      btnId: "buySelectedPkgBtn",
       feedbackId: "buyPkgFeedback",
       matchFn: function (kd) { return kd.productId === pkg.id && kd.pool !== "bulk" && kd.pool !== "ctv"; }
     });
@@ -921,6 +966,7 @@
       unitPrice: BULK_UNIT_PRICE,
       label: "Key Tùy Chọn",
       requireCtv: false,
+      btnId: "buyBulkBtn",
       feedbackId: "bulkFeedback",
       matchFn: function (kd) { return kd.pool === "bulk" || kd.productId === BULK_PRODUCT_ID; }
     });
@@ -934,6 +980,7 @@
       unitPrice: CTV_UNIT_PRICE,
       label: "Key CTV",
       requireCtv: true,
+      btnId: "buyCtvBtn",
       feedbackId: "ctvBuyFeedback",
       matchFn: function (kd) { return kd.pool === "ctv" || kd.productId === CTV_PRODUCT_ID; }
     });
@@ -1012,7 +1059,6 @@
       '</div>';
     }).join("");
   };
-
   async function findUserDocByIdentifier(raw) {
     const qStr = String(raw || "").trim().toLowerCase();
     if (!qStr) return null;
@@ -1145,14 +1191,21 @@
     const formatted = formatKeysOnePerLine(rawText);
     if (!formatted) return showErr("Vui lòng nhập ít nhất 1 mã key.", feedbackId);
     const list = formatted.split("\n");
-    for (let i = 0; i < list.length; i++) {
-      await addDoc(collection(db, COL_KEYS), {
-        code: list[i],
-        pool: poolType,
-        productId: productId,
-        sold: false,
-        createdAt: serverTimestamp()
-      });
+    const CHUNK_SIZE = 450;
+    for (let start = 0; start < list.length; start += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      const slice = list.slice(start, start + CHUNK_SIZE);
+      for (let i = 0; i < slice.length; i++) {
+        const newRef = doc(collection(db, COL_KEYS));
+        batch.set(newRef, {
+          code: slice[i],
+          pool: poolType,
+          productId: productId,
+          sold: false,
+          createdAt: serverTimestamp()
+        });
+      }
+      await batch.commit();
     }
     showMsg("Đã nhập " + list.length + " key vào kho.", feedbackId);
     await loadPublicCatalog();
@@ -1184,7 +1237,11 @@
       box.innerHTML = "<div style='color:#94a3b8; font-size:12.5px; margin-top:6px;'>Không có key chưa bán phù hợp.</div>";
       return;
     }
-    box.innerHTML = filtered.map(function (k) {
+    const displayList = filtered.slice(0, 200);
+    const extraNote = filtered.length > 200
+      ? "<div style='color:#fbbf24; font-size:12px; margin-top:6px;'>Đang hiển thị 200/" + filtered.length + " key (dùng ô tìm kiếm để lọc nhanh).</div>"
+      : "";
+    box.innerHTML = extraNote + displayList.map(function (k) {
       return '<div class="key-row">' +
         '<div class="key-left">' +
           '<input type="checkbox" class="key-check" data-key-id="' + k.id + '" />' +
@@ -1219,8 +1276,15 @@
     const box = document.getElementById(map[pool]);
     const checked = Array.from(box.querySelectorAll(".key-check:checked"));
     if (!checked.length) return showErr("Chưa chọn key nào để xóa.", fbMap[pool]);
-    for (let i = 0; i < checked.length; i++) {
-      await deleteDoc(doc(db, COL_KEYS, checked[i].getAttribute("data-key-id")));
+
+    const CHUNK_SIZE = 450;
+    for (let start = 0; start < checked.length; start += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      const slice = checked.slice(start, start + CHUNK_SIZE);
+      for (let i = 0; i < slice.length; i++) {
+        batch.delete(doc(db, COL_KEYS, slice[i].getAttribute("data-key-id")));
+      }
+      await batch.commit();
     }
     showMsg("Đã xóa " + checked.length + " key.", fbMap[pool]);
     await loadPublicCatalog();
